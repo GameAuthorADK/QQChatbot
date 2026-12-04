@@ -90,6 +90,10 @@ PERSONA_VIOLATION_RE = re.compile(
     r"^[-*•]\s*违反第\s*(\d+)\s*条\s*[:：]\s*(.+?)"
     r"(?:\s*[｜|]\s*(严重|一般|轻微))?\s*$"
 )
+#: 用户文字里提到图片，但本轮没有图片附件
+IMAGE_MENTION_RE = re.compile(
+    r"\[图片\]|\[非文本消息\]|[（(]图片[）)]|图片|看图|发图|图里|这张图|截图|照片"
+)
 
 
 HOUSE_RULES = {
@@ -2770,7 +2774,11 @@ class Runtime:
                 f"{str(item.get('summary') or '')}"
                 for item in cross
             ]
-            system += "\n\n【该用户在其他群的记忆】\n" + "\n".join(lines)
+            system += (
+                "\n\n【该用户在其他群的记忆｜只作背景，不代表当前群或当前消息】\n"
+                + "\n".join(lines)
+                + "\n这些记忆只用于了解这个用户，不要用它虚构当前群、当前消息里的图片、事件或对话。"
+            )
         if mode == "chat":
             try:
                 recent = self.store.recent_proactive(
@@ -2806,6 +2814,13 @@ class Runtime:
                 system += "\n\n【人设自检提醒】\n" + "\n".join(lines)[:900]
         current_text = msg.content or "[非文本消息]"
         memory_text = current_text
+        image_atts = [a for a in msg.attachments if a.kind == "image"]
+        if not image_atts and IMAGE_MENTION_RE.search(current_text):
+            system += (
+                "\n\n【本轮没有图片附件】\n"
+                "用户消息里提到了图片或看图，但这一轮没有收到任何图片附件。\n"
+                "如果用户说发了图，直接说明没有收到图片，不要猜测或编造图片内容。"
+            )
         context = (context or "").strip()
         if context:
             speaker = (msg.member_openid or "")[-4:] or "当前用户"
@@ -2816,7 +2831,6 @@ class Runtime:
             )
         else:
             user_text = current_text
-        image_atts = [a for a in msg.attachments if a.kind == "image"]
         user_content: str | list = user_text
         if image_atts:
             if not self.cfg.vision_enabled:

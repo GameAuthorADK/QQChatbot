@@ -3555,7 +3555,11 @@ class TestBatchFeatures(unittest.TestCase):
         system = seen[0][0].content
         self.assertIn("【历史对话摘要】", system)
         self.assertIn("群2记忆", system)
-        self.assertIn("【该用户在其他群的记忆】", system)
+        self.assertIn(
+            "【该用户在其他群的记忆｜只作背景，不代表当前群或当前消息】",
+            system,
+        )
+        self.assertIn("不要用它虚构", system)
         self.assertIn("群1记忆", system)
 
     def test_memory_injection_is_not_truncated(self):
@@ -3589,6 +3593,57 @@ class TestBatchFeatures(unittest.TestCase):
         self.assertEqual(
             rt.store.get_summary("g2", "U1", "chat"), current
         )
+
+    def test_text_only_image_mention_gets_no_image_note(self):
+        import asyncio
+        from types import SimpleNamespace
+        from qqbot.events import GroupMessage
+
+        seen = []
+
+        class Provider:
+            id = "openai"
+
+            async def complete(self, messages, **kw):
+                seen.append(messages)
+                return SimpleNamespace(text="没收到图片", usage={})
+
+        rt = self._rt()
+        rt.provider = Provider()
+        msg = GroupMessage(
+            "g", "m", "member", "id",
+            "你现在应该可以看图了 [图片]", "", 0, mentioned=True,
+        )
+        asyncio.run(rt._generate(msg))
+        system = seen[0][0].content
+        self.assertIn("【本轮没有图片附件】", system)
+        self.assertIn("不要猜测或编造图片内容", system)
+        thread = rt.store.get_thread("g", "m", "chat")
+        self.assertEqual(
+            thread[0]["content"], "你现在应该可以看图了 [图片]"
+        )
+
+    def test_normal_text_has_no_image_note(self):
+        import asyncio
+        from types import SimpleNamespace
+        from qqbot.events import GroupMessage
+
+        seen = []
+
+        class Provider:
+            id = "openai"
+
+            async def complete(self, messages, **kw):
+                seen.append(messages)
+                return SimpleNamespace(text="行", usage={})
+
+        rt = self._rt()
+        rt.provider = Provider()
+        msg = GroupMessage(
+            "g", "m", "member", "id", "今天好热", "", 0, mentioned=True
+        )
+        asyncio.run(rt._generate(msg))
+        self.assertNotIn("【本轮没有图片附件】", seen[0][0].content)
 
     def test_proactive_only_enters_memory_after_reply(self):
         import asyncio
