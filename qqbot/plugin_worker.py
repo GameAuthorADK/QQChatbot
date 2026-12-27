@@ -29,6 +29,10 @@ _BLOCKED = {
     "socket.getaddrinfo",
     "socket.gethostbyname",
     "socket.sethostname",
+    "socket.__new__",
+    "socket.sendto",
+    "socket.sendmsg",
+    "socket.sendmsg_afalg",
     "subprocess.Popen",
     "os.system",
     "os.exec",
@@ -37,6 +41,10 @@ _BLOCKED = {
     "os.remove",
     "os.rename",
     "os.replace",
+    "os.startfile",
+    "os.startfile/2",
+    "os.truncate",
+    "os.ftruncate",
     "os.mkdir",
     "os.rmdir",
     "os.chmod",
@@ -44,6 +52,12 @@ _BLOCKED = {
     "os.link",
     "os.symlink",
     "os.utime",
+    "sqlite3.connect",
+    "sqlite3.connect/handle",
+    "sqlite3.enable_load_extension",
+    "sqlite3.load_extension",
+    "gc.get_objects",
+    "gc.get_referrers",
     "shutil.copyfile",
     "shutil.copymode",
     "shutil.copystat",
@@ -55,15 +69,37 @@ _BLOCKED = {
     "ctypes.call_function",
 }
 
+#: 直接拒绝导入的模块（ctypes / 子进程 / 注册表等底层能力）
+_BLOCKED_MODULES = {
+    "ctypes",
+    "_ctypes",
+    "_winapi",
+    "subprocess",
+    "winreg",
+    "multiprocessing",
+    "_multiprocessing",
+    "_posixsubprocess",
+}
+
 _WRITE_FLAGS = (
     os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 )
 
 
 def _install_guard() -> None:
+    # winreg / _winapi 会被 os 在导入时提前放进 sys.modules，缓存命中时不会
+    # 触发 import 审计事件；先摘掉，插件再 import 就能被拦下。
+    for name in list(_BLOCKED_MODULES):
+        sys.modules.pop(name, None)
+
     def hook(event: str, args) -> None:
-        if event in _BLOCKED:
+        if event in _BLOCKED or event.startswith("winreg."):
             raise PermissionError(f"插件禁止的操作：{event}")
+
+        if event == "import":
+            module = str(args[0]) if args else ""
+            if module.split(".")[0] in _BLOCKED_MODULES:
+                raise PermissionError(f"插件禁止导入模块：{module}")
 
         if event == "open":
             mode = args[1] if len(args) > 1 else None

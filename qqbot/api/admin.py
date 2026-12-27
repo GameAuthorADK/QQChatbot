@@ -9,6 +9,7 @@ import platform
 import re
 import secrets as pysecrets
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -44,6 +45,76 @@ log = logging.getLogger(__name__)
 
 #: 启动时生成，随窗口 URL 下发
 SESSION_TOKEN = pysecrets.token_urlsafe(24)
+
+#: 还原备份时允许的 zip 上限（防 zip 炸弹）
+MAX_RESTORE_ENTRIES = 2000
+MAX_RESTORE_BYTES = 1024 * 1024 * 1024
+#: 备份数据库必须包含的核心表
+RESTORE_CORE_TABLES = ("meta", "groups", "threads")
+
+
+def _zip_restore_problem(zf) -> str | None:
+    """解压前检查备份条目数和声明的解压总大小；没问题返回 None。"""
+    infos = zf.infolist()
+    if len(infos) > MAX_RESTORE_ENTRIES:
+        return f"备份条目过多（上限 {MAX_RESTORE_ENTRIES} 个）"
+    total = 0
+    for info in infos:
+        try:
+            total += max(0, int(getattr(info, "file_size", 0) or 0))
+        except (TypeError, ValueError):
+            return "备份条目大小不合法"
+        if total > MAX_RESTORE_BYTES:
+            return "备份解压后过大（上限 1 GB）"
+    return None
+
+
+def _backup_db_problem(db_file: Path) -> str | None:
+    """校验备份里的 SQLite：完整性必须为 ok，且核心表齐全；没问题返回 None。"""
+    try:
+        conn = sqlite3.connect(db_file)
+    except sqlite3.Error:
+        return "备份数据库无法打开"
+    try:
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if len(rows) != 1 or str(rows[0][0]).lower() != "ok":
+            return "备份数据库完整性校验未通过"
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        missing = [t for t in RESTORE_CORE_TABLES if t not in tables]
+        if missing:
+            return "备份数据库缺少核心表：" + "、".join(missing)
+    except sqlite3.Error:
+        return "备份数据库损坏或格式不正确"
+    finally:
+        conn.close()
+    return None
+
+
+def _copy_new_tree(src: Path, dest: Path) -> None:
+    """把 src 下的文件拷进 dest：只新增，目标已存在的文件一律跳过。"""
+    for path in src.rglob("*"):
+        rel = path.relative_to(src)
+        out = dest / rel
+        if path.is_dir():
+            if out.exists() and not out.is_dir():
+                continue  # 同名位置已是文件：跳过，不能覆盖
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                log.warning("还原插件目录失败（已跳过）%s: %s", rel.as_posix(), exc)
+        elif path.is_file():
+            if out.exists():
+                continue
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, out)
+            except OSError as exc:
+                log.warning("还原插件文件失败（已跳过）%s: %s", rel.as_posix(), exc)
 
 
 def _host_ok(request: Request) -> bool:
@@ -167,7 +238,7 @@ def create_app(rt: Runtime) -> FastAPI:
         if status not in {"active", "pending", "disabled", "removed"}:
             raise HTTPException(status_code=400, detail="非法的群状态")
         rt.store.set_group_status(group_openid, status)
-        rt.store.audit("group.status", target=group_openid, actor="admin", status=status)
+        rt.store.audit("group.status", target=group_openid[-6:], actor="admin", status=status)
         return {"ok": True, "status": status}
 
     @app.post("/api/groups/{group_openid}/listen")
@@ -177,7 +248,7 @@ def create_app(rt: Runtime) -> FastAPI:
         enabled = bool(body.get("enabled"))
         rt.store.set_group_listen(group_openid, enabled)
         rt.store.audit(
-            "group.listen", target=group_openid, actor="admin", enabled=enabled
+            "group.listen", target=group_openid[-6:], actor="admin", enabled=enabled
         )
         return {"ok": True, "listen_enabled": enabled}
 
@@ -191,7 +262,7 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(status_code=400, detail="人数必须是数字") from None
         rt.store.set_group_member_count(group_openid, count)
         rt.store.audit(
-            "group.members", target=group_openid, actor="admin", count=count
+            "group.members", target=group_openid[-6:], actor="admin", count=count
         )
         return {"ok": True, "member_count": rt.store.group_member_count(group_openid)}
 
@@ -212,7 +283,7 @@ def create_app(rt: Runtime) -> FastAPI:
         data = rt.apply_group_reply(group_openid, body)
         rt.store.audit(
             "group.reply",
-            target=group_openid,
+            target=group_openid[-6:],
             actor="admin",
             keys=sorted(body.keys()),
         )
@@ -222,7 +293,7 @@ def create_app(rt: Runtime) -> FastAPI:
     async def reset_group_reply(group_openid: str, request: Request):
         guard(request)
         rt.store.clear_group_reply(group_openid)
-        rt.store.audit("group.reply.reset", target=group_openid, actor="admin")
+        rt.store.audit("group.reply.reset", target=group_openid[-6:], actor="admin")
         return {
             "ok": True,
             "effective": vars(rt.reply_settings(group_openid)),
@@ -266,7 +337,7 @@ def create_app(rt: Runtime) -> FastAPI:
             overrides = dict(overrides)
             overrides["listen_enabled"] = payload["listen_enabled"]
         data = rt.apply_group_reply(group_openid, overrides)
-        rt.store.audit("group.reply.import", target=group_openid, actor="admin")
+        rt.store.audit("group.reply.import", target=group_openid[-6:], actor="admin")
         return {"ok": True, **data}
 
     @app.get("/api/provider/presets")
@@ -452,7 +523,8 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(status_code=400, detail="缺少群或成员标识")
         if not summary:
             raise HTTPException(status_code=400, detail="内容不能为空")
-        rt.store.save_memory_state(group, member, summary, [], mode=mode)
+        # 只改摘要：待整理队列里还没整理的消息必须保留
+        rt.store.set_summary(group, member, summary, mode=mode)
         rt.store.audit(
             "memory.item.update",
             target=f"{group[-6:]}/{member[-6:]}/{mode}",
@@ -469,11 +541,54 @@ def create_app(rt: Runtime) -> FastAPI:
         mode = str(body.get("mode") or "chat")[:24]
         if not group or not member:
             raise HTTPException(status_code=400, detail="缺少群或成员标识")
-        rt.store.save_memory_state(group, member, "", [], mode=mode)
+        rt.store.set_summary(group, member, "", mode=mode)
         rt.store.audit(
             "memory.item.delete",
             target=f"{group[-6:]}/{member[-6:]}/{mode}",
             actor="admin",
+        )
+        return {"ok": True}
+
+    @app.get("/api/memory/profiles")
+    async def get_profiles(request: Request, page: int = 1, size: int = 10):
+        """「我认识的人」：按人存的画像，不按群。"""
+        guard(request)
+        items, total = rt.store.list_profiles_page(page, size)
+        size = max(1, min(50, size))
+        pages = max(1, (total + size - 1) // size)
+        return {
+            "items": items,
+            "total": total,
+            "page": min(max(1, page), pages),
+            "pages": pages,
+        }
+
+    @app.post("/api/memory/profile")
+    async def set_profile(request: Request):
+        guard(request)
+        body = await request.json()
+        member = str(body.get("member") or "")
+        profile = str(body.get("profile") or "").strip()[:2000]
+        if not member:
+            raise HTTPException(status_code=400, detail="缺少成员标识")
+        if not profile:
+            raise HTTPException(status_code=400, detail="内容不能为空")
+        rt.store.set_profile(member, profile)
+        rt.store.audit(
+            "memory.profile.update", target=member[-6:], actor="admin"
+        )
+        return {"ok": True}
+
+    @app.post("/api/memory/profile/delete")
+    async def delete_profile(request: Request):
+        guard(request)
+        body = await request.json()
+        member = str(body.get("member") or "")
+        if not member:
+            raise HTTPException(status_code=400, detail="缺少成员标识")
+        rt.store.delete_profile(member)
+        rt.store.audit(
+            "memory.profile.delete", target=member[-6:], actor="admin"
         )
         return {"ok": True}
 
@@ -770,8 +885,13 @@ def create_app(rt: Runtime) -> FastAPI:
         if "listen_enabled" in payload:
             effective = dict(effective)
             effective["listen_enabled"] = payload["listen_enabled"]
-        await rt.apply_reply(effective)
-        await rt.apply_settings(effective)
+        try:
+            await rt.apply_reply(effective)
+            await rt.apply_settings(effective)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"回复配置格式不正确：{exc}"
+            ) from None
         rt.store.audit("reply.default.import", actor="admin")
         return {
             "ok": True,
@@ -827,6 +947,7 @@ def create_app(rt: Runtime) -> FastAPI:
             "auto_summary": rt.cfg.auto_summary,
             "trigger_tokens": rt.cfg.summary_trigger_tokens,
             "items": rt.store.list_summaries(),
+            "profiles": rt.store.list_profiles(),
         }
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         out_dir = RUNTIME_DIR / "memory"
@@ -873,12 +994,19 @@ def create_app(rt: Runtime) -> FastAPI:
         if "persona" in payload or "bot_name" in payload:
             raise HTTPException(status_code=400, detail="记忆文件不应包含人设字段")
 
-        await rt.apply_memory(
-            {
-                "auto_summary": payload.get("auto_summary", rt.cfg.auto_summary),
-                "trigger_tokens": payload.get("trigger_tokens", rt.cfg.summary_trigger_tokens),
-            }
-        )
+        try:
+            await rt.apply_memory(
+                {
+                    "auto_summary": payload.get("auto_summary", rt.cfg.auto_summary),
+                    "trigger_tokens": payload.get(
+                        "trigger_tokens", rt.cfg.summary_trigger_tokens
+                    ),
+                }
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"记忆配置格式不正确：{exc}"
+            ) from None
         restored = 0
         for item in payload.get("items") or []:
             if not isinstance(item, dict):
@@ -886,10 +1014,22 @@ def create_app(rt: Runtime) -> FastAPI:
             g, m, s = item.get("group"), item.get("member"), item.get("summary")
             mode = str(item.get("mode") or "chat")[:24]
             if g and m and s:
-                rt.store.save_memory_state(g, m, str(s), [], mode=mode)
+                rt.store.set_summary(g, m, str(s), mode=mode)
                 restored += 1
-        rt.store.audit("memory.import", actor="admin", restored=restored)
-        return {"ok": True, "restored": restored}
+        profiles = 0
+        for item in payload.get("profiles") or []:
+            # 「我认识的人」跟记忆一起备份；旧版导出文件里没有这一项
+            if not isinstance(item, dict):
+                continue
+            m, p = item.get("member"), item.get("profile")
+            profile = str(p or "").strip()[:2000]
+            if m and profile:
+                rt.store.set_profile(str(m), profile)
+                profiles += 1
+        rt.store.audit(
+            "memory.import", actor="admin", restored=restored, profiles=profiles
+        )
+        return {"ok": True, "restored": restored, "profiles": profiles}
 
     @app.post("/api/persona/import")
     async def import_persona(request: Request):
@@ -1319,7 +1459,7 @@ def create_app(rt: Runtime) -> FastAPI:
         if rule not in ("default", "hr2", "hr3", "hr4"):
             raise HTTPException(status_code=400, detail="非法的房规")
         rt.store.set_group_house_rule(group_openid, rule)
-        rt.store.audit("config.house_rule", target=group_openid, actor="admin", rule=rule)
+        rt.store.audit("config.house_rule", target=group_openid[-6:], actor="admin", rule=rule)
         return {"ok": True, "house_rule": rule}
 
     @app.post("/api/groups/{group_openid}/rulepack")
@@ -1331,7 +1471,7 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(status_code=400, detail="没有这个规则包")
         rt.store.set_group_rulepack(group_openid, pack_id)
         rt.store.audit(
-            "config.rulepack", target=group_openid, actor="admin", pack=pack_id
+            "config.rulepack", target=group_openid[-6:], actor="admin", pack=pack_id
         )
         return {"ok": True, "rulepack": pack_id}
 
@@ -1450,8 +1590,13 @@ def create_app(rt: Runtime) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"非法路径：{name}")
             if path.parts and path.parts[0] not in ("data", "profiles", "plugins", "manifest.json"):
                 raise HTTPException(status_code=400, detail=f"备份里包含未知目录：{name}")
-            if name.endswith("secrets.dat"):
+            if path.name.lower() == "secrets.dat":
                 raise HTTPException(status_code=400, detail="备份里不应包含密钥文件")
+
+        problem = _zip_restore_problem(zf)
+        if problem:
+            zf.close()
+            raise HTTPException(status_code=400, detail=problem)
 
         tmp = Path(tempfile.mkdtemp(dir=str(RUNTIME_DIR), prefix="restore_"))
         try:
@@ -1459,13 +1604,38 @@ def create_app(rt: Runtime) -> FastAPI:
             db_file = tmp / "data" / "bot.db"
             if not db_file.exists():
                 raise HTTPException(status_code=400, detail="备份里没有 data/bot.db")
+            problem = _backup_db_problem(db_file)
+            if problem:
+                raise HTTPException(status_code=400, detail=problem)
+
+            # 校验通过、动当前数据之前，先留一份还原前的数据库快照
+            rt.store.checkpoint()
+            db_path = Path(rt.store.path)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            snapshot = db_path.parent / f"backup-before-restore-{stamp}.db"
+            n = 1
+            while snapshot.exists():
+                # 同一秒内连续还原两次也不能覆盖上一份还原前快照
+                snapshot = db_path.parent / f"backup-before-restore-{stamp}-{n}.db"
+                n += 1
+            shutil.copy2(db_path, snapshot)
+
             rt.store.restore_from(db_file)
 
-            for sub, target in (("profiles", PROFILES_DIR), ("plugins", PLUGINS_DIR)):
-                src = tmp / sub
-                if src.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(src, target, dirs_exist_ok=True)
+            profiles_src = tmp / "profiles"
+            if profiles_src.is_dir():
+                PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(profiles_src, PROFILES_DIR, dirs_exist_ok=True)
+            plugins_src = tmp / "plugins"
+            if plugins_src.is_dir():
+                PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+                # 插件代码只新增不覆盖：同名文件保留本机现有版本，是否启用由主人手动决定
+                _copy_new_tree(plugins_src, PLUGINS_DIR)
+
+            # 还原后的库可能带着旧的滥用状态，内存里的计数/警告也一起清掉
+            abuse = getattr(rt, "abuse", None)
+            if abuse is not None:
+                abuse.reset()
 
             rt.load_packs()
             rt.reload_games()
@@ -1574,22 +1744,21 @@ def create_app(rt: Runtime) -> FastAPI:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             info = {
                 "instance_id": instance_id(),
-                "base": str(BASE),
+                # 只给长度和末级目录名，不把本机绝对路径打进可能外发的诊断包
+                "base_name": BASE.name,
                 "base_len": len(str(BASE)),
                 "python": sys.version.split()[0],
                 "platform": platform.platform(),
                 "arch": platform.machine(),
                 "locale": platform.locale() if hasattr(platform, "locale") else "",
-                "state": rt.snapshot(),
+                # 单独的脱敏摘要：不含完整 openid / AppID / 配置原文 / 密钥
+                "state": rt.diagnostics_snapshot(),
             }
             z.writestr("instance.json", json.dumps(info, ensure_ascii=False, indent=2))
             if LOG_DIR.exists():
                 for f in sorted(LOG_DIR.glob("*.log*"))[-5:]:
                     z.write(f, f"logs/{f.name}")
-            # 配置里不含密钥
-            cfg_file = BASE / "config" / "instance.yaml"
-            if cfg_file.exists():
-                z.write(cfg_file, "config/instance.yaml")
+            # instance.yaml 里有完整 appId，不打包；日志本身已统一脱敏
         out.write_bytes(buf.getvalue())
         rt.store.audit("diagnostics.export", target=out.name, actor="admin")
         return {"ok": True, "path": str(out), "size": out.stat().st_size}

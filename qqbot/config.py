@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import yamlutil
 from .paths import INSTANCE_YAML
+
+log = logging.getLogger(__name__)
 
 DEFAULT_REPLY = "收到，我先看看。"
 
@@ -153,7 +156,18 @@ class InstanceConfig:
 def load(path: Path = INSTANCE_YAML) -> InstanceConfig:
     if not path.exists():
         return InstanceConfig()
-    raw = yamlutil.load_file(path)
+    try:
+        raw = yamlutil.load_file(path)
+    except Exception as exc:
+        log.warning("配置文件读取失败，使用默认配置：%s", exc)
+        return InstanceConfig()
+    if raw is None:
+        # 空文件 / 只有注释：按默认配置启动
+        return InstanceConfig()
+    if not isinstance(raw, dict):
+        # 顶层不是映射（例如写成了列表或纯文本）：别抛 AttributeError，回退默认配置
+        log.warning("配置文件顶层不是映射，使用默认配置（%s）", type(raw).__name__)
+        return InstanceConfig()
     known = {k: v for k, v in raw.items() if k in InstanceConfig.__dataclass_fields__}
     known.pop("extra", None)
     return InstanceConfig(**known)

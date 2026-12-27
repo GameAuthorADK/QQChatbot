@@ -35,6 +35,10 @@ except Exception:  # pragma: no cover
 log = logging.getLogger(__name__)
 
 GATEWAY_URL = "https://api.bot.qq.com/gateway"
+#: 普通重试到上限后，改成隔这么久试一次，直到连上或手动停止
+SLOW_RETRY_S = 300.0
+#: 会话至少存活这么久，OP 7 才算「正常结束」并清零重试计数；防止服务端异常时 OP 7 紧循环
+MIN_HEALTHY_SESSION_S = 30.0
 
 EventHandler = Callable[[GroupMessage | SystemEvent], Awaitable[None]]
 StateHandler = Callable[["GatewayState"], None]
@@ -61,6 +65,7 @@ class Gateway:
         intents: int = protocol.DEFAULT_INTENTS,
         shard: tuple[int, int] = (0, 1),
         max_retries: int = 20,
+        healthy_session_s: float = MIN_HEALTHY_SESSION_S,
     ):
         self.tokens = tokens
         self.on_event = on_event
@@ -68,6 +73,7 @@ class Gateway:
         self.intents = intents
         self.shard = shard
         self.max_retries = max_retries
+        self.healthy_session_s = healthy_session_s
 
         self.state = GatewayState.IDLE
         self.session_id: str | None = None
@@ -126,9 +132,18 @@ class Gateway:
                     self._set_state(
                         GatewayState.RESUMING if self.session_id else GatewayState.CONNECTING
                     )
-                await self._session()
-                retries = 0
-                backoff = 1.0
+                self._last_error = ""
+                requested = await self._session()
+                if requested:
+                    # 服务端要求重连是日常行为：只有这种正常结束才清零重试计数
+                    retries = 0
+                    backoff = 1.0
+                    continue
+                # 会话正常结束但不是服务端要求的（比如没收到关闭帧就断了）：
+                # 按一次失败处理，走退避，免得网络一抖就一秒一次地重连
+                if self._last_error != "会话存活过短":
+                    self._last_error = "连接意外断开"
+                    log.warning("网关连接意外断开")
             except asyncio.CancelledError:
                 raise
             except errors.BotError as exc:
@@ -146,14 +161,21 @@ class Gateway:
                 return
 
             retries += 1
-            if retries > self.max_retries:
-                log.error("重连次数超过上限（%d），停止", self.max_retries)
-                self._set_state(GatewayState.FATAL)
-                return
-
-            self._set_state(GatewayState.RECONNECTING)
             delay = min(backoff, 60.0) * (0.8 + random.random() * 0.4)
-            log.info("将在 %.1fs 后重连（第 %d 次）", delay, retries)
+            if retries > self.max_retries:
+                # 重试到上限后不再放弃：断网半小时也不该让机器人永久离线。
+                # 改成慢速保底，直到连上或手动停止
+                if retries == self.max_retries + 1:
+                    log.error(
+                        "重连次数超过上限（%d），转为每 %ds 尝试一次",
+                        self.max_retries,
+                        int(SLOW_RETRY_S),
+                    )
+                delay = SLOW_RETRY_S * (0.8 + random.random() * 0.4)
+                self._set_state(GatewayState.RECONNECTING)
+            else:
+                self._set_state(GatewayState.RECONNECTING)
+                log.info("将在 %.1fs 后重连（第 %d 次）", delay, retries)
             await asyncio.sleep(delay)
             backoff = min(backoff * 2, 60.0)
 
@@ -178,7 +200,8 @@ class Gateway:
             raise errors.BotError(errors.GATEWAY_URL_FAILED, "网关地址为空")
         return url
 
-    async def _session(self) -> None:
+    async def _session(self) -> bool:
+        """跑完一次会话。返回 True 表示是服务端要求重连（OP_RECONNECT）。"""
         url = await self._gateway_url()
         token = await self.tokens.get()
 
@@ -192,6 +215,7 @@ class Gateway:
         except Exception as exc:
             raise errors.BotError(errors.WS_CONNECT_FAILED, "无法建立 wss 连接") from exc
 
+        started = time.monotonic()
         async with ws:
             # 1) Hello
             raw = await asyncio.wait_for(ws.recv(), timeout=20)
@@ -212,13 +236,26 @@ class Gateway:
 
             hb = asyncio.create_task(self._heartbeat(ws, interval), name="heartbeat")
             try:
-                await self._read_loop(ws)
+                requested = await self._read_loop(ws)
             finally:
                 hb.cancel()
                 try:
                     await hb
                 except (asyncio.CancelledError, Exception):
                     pass
+            if requested:
+                lived = time.monotonic() - started
+                if lived < self.healthy_session_s:
+                    # 服务端异常时可能连着发 OP 7：会话没活多久就要求重连，
+                    # 不能当成正常结束，否则会丢掉退避、变成紧循环
+                    self._last_error = "会话存活过短"
+                    log.warning(
+                        "服务端要求重连，但会话只存活了 %.1fs（不足 %ds），按一次失败处理",
+                        lived,
+                        int(self.healthy_session_s),
+                    )
+                    return False
+            return requested
 
     async def _heartbeat(self, ws, interval: float) -> None:
         while True:
@@ -238,7 +275,8 @@ class Gateway:
                     pass
                 return
 
-    async def _read_loop(self, ws) -> None:
+    async def _read_loop(self, ws) -> bool:
+        """读事件直到连接结束。返回 True 表示是服务端要求重连。"""
         async for raw in ws:
             try:
                 msg = protocol.decode(raw)
@@ -254,7 +292,7 @@ class Gateway:
 
             if op == protocol.OP_RECONNECT:
                 log.info("服务端要求重连")
-                return
+                return True
 
             if op == protocol.OP_INVALID_SESSION:
                 log.warning("会话失效，清空后重新鉴权")

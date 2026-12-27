@@ -23,9 +23,10 @@ def load(text: str):
     return _safe.load(text) or {}
 
 
-def load_file(path) -> dict:
+def load_file(path):
+    """读取 YAML 文件原样返回（空文件返回 None，由调用方决定默认值）。"""
     with open(path, "r", encoding="utf-8") as f:
-        return _safe.load(f) or {}
+        return _safe.load(f)
 
 
 def dump(data) -> str:

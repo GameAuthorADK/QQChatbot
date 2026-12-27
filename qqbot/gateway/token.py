@@ -78,9 +78,17 @@ class TokenManager:
 
             if resp.status_code >= 400:
                 self._failures += 1
+                if resp.status_code in (400, 401, 403):
+                    # 只有平台明确拒绝凭据才算无效
+                    raise errors.BotError(
+                        errors.TOKEN_INVALID,
+                        f"获取访问凭证失败（HTTP {resp.status_code}）",
+                    )
+                # 429 / 5xx 是平台临时故障，按可重试处理，不让网关直接掉线
                 raise errors.BotError(
-                    errors.TOKEN_INVALID,
+                    errors.TOKEN_FETCH_FAILED,
                     f"获取访问凭证失败（HTTP {resp.status_code}）",
+                    retryable=True,
                 )
 
             try:

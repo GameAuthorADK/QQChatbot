@@ -56,7 +56,7 @@ class AbuseGuard:
                 log.info("滥用警告 group=%s member=%s count=%d", group[-4:], member[-4:], count)
                 self.store.audit(
                     "abuse.warn", target=f"{group[-6:]}/{member[-6:]}",
-                    actor=member, count=count,
+                    actor=member[-6:], count=count,
                 )
                 return Decision("warn", count=count, message=self.cfg.abuse_warn_text)
             return Decision("ok", count=count)

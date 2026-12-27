@@ -197,7 +197,7 @@ def handle(ctx):
 ```
 
 - 默认关闭，必须界面启用
-- 跑在独立子进程：禁网、禁写文件、禁子进程、禁 ctypes
+- 跑在独立子进程：禁网、禁写文件、禁子进程、禁导入 ctypes / `_winapi` / subprocess / winreg / multiprocessing，禁 sqlite3、socket 创建、gc.get_objects 等
 - 3 秒超时
 - 错误码：`E3101` 崩溃、`E3102` 超时、`E3110` 越界操作
 - 文件改动后自动停用
@@ -223,9 +223,12 @@ def handle(ctx):
 
 - 规则/游戏/模式的声明部分只做 AST 字面量读取，不执行
 - 代码插件、规则 hook、游戏 `handle` 在子进程沙箱运行
-- 沙箱不是内核级隔离，挡不住精心构造的底层绕过
-- 只运行自己写的或可信来源的 `.py`
-- 备份不包含密钥；恢复时拒绝 `secrets.dat` 和路径穿越
+- 沙箱是进程内的 `sys.addaudithook` 审计钩子，**防误用不防恶意**：插件代码可以访问
+  `sys.modules["qqbot.plugin_worker"]` 清空 `_BLOCKED`，或改写钩子函数的 `__code__` 中和检查（实测确认）
+- 真正的隔离需要受限令牌 / AppContainer 等系统级方案，超出本项目范围；只运行自己写的或可信来源的 `.py`
+- 备份不包含密钥；恢复时拒绝 `secrets.dat` 和路径穿越，限制解压体积与条目数
+- 还原前先把当前数据库复制为 `data/backup-before-restore-<时间戳>.db` 并校验备份数据库；
+  还原后代码插件、小游戏、规则 hook 一律关闭，`plugins/` 只新增文件、不覆盖同名文件
 
 ---
 

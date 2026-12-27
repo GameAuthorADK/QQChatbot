@@ -16,14 +16,22 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-# 0) refuse to rebuild while the app is running
-$running = Get-Process -Name QQChatbot -ErrorAction SilentlyContinue
+# 0) refuse to rebuild while an instance from this repository is running
+#    (an instance running from another folder is read-only to us and does not touch dist)
+$running = Get-Process -Name QQChatbot -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($PSScriptRoot, [System.StringComparison]::OrdinalIgnoreCase) }
+    catch { $false }
+}
 if ($running) {
-    Write-Host "QQChatbot is running (PID $($running.Id -join ',')). Close it first." -ForegroundColor Red
+    Write-Host "QQChatbot from this repository is running (PID $($running.Id -join ',')). Close it first." -ForegroundColor Red
     exit 1
 }
 
 $py = ".\.venv\Scripts\python.exe"
+if (-not (Test-Path $py)) {
+    # embeddable Python layout used by this checkout
+    $py = ".\.venv\python.exe"
+}
 if (-not (Test-Path $py)) {
     Write-Host "Missing venv. Run these first:" -ForegroundColor Yellow
     Write-Host "  python -m venv .venv"
@@ -34,7 +42,7 @@ if (-not (Test-Path $py)) {
 # 1) tests
 if (-not $SkipTests) {
     Write-Host "== tests ==" -ForegroundColor Cyan
-    & $py -m unittest discover -s tests
+    & $py -B -m unittest discover -s tests
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Tests failed." -ForegroundColor Red
         exit 1
@@ -75,7 +83,7 @@ if (-not $Fresh -and (Test-Path $dist)) {
 
 # 3) build
 Write-Host "== pyinstaller ==" -ForegroundColor Cyan
-& ".\.venv\Scripts\pyinstaller.exe" --noconfirm --clean --onedir --noconsole --name QQChatbot --icon "assets\icon.ico" --add-data "assets;assets" --hidden-import pystray --hidden-import pystray._win32 --hidden-import six --hidden-import six.moves --collect-submodules pystray entry.py
+& $py -B -m PyInstaller --noconfirm --clean --onedir --noconsole --name QQChatbot --icon "assets\icon.ico" --add-data "assets;assets" --hidden-import pystray --hidden-import pystray._win32 --hidden-import six --hidden-import six.moves --collect-submodules pystray entry.py
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed. User data is still at: $stash" -ForegroundColor Red
     exit 1

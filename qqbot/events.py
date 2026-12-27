@@ -31,6 +31,8 @@ class GroupMessage:
     raw_type: str = "GROUP_AT_MESSAGE_CREATE"
     mentioned: bool = True
     union_openid: str = ""
+    #: 群昵称。平台不保证一定下发；是用户自己填的，只能当称呼用，不能用于权限判断
+    username: str = ""
 
 
 @dataclass(frozen=True)
@@ -121,4 +123,5 @@ def parse_group_message(
         raw_type=raw_type,
         mentioned=mentioned,
         union_openid=author.get("union_openid") or "",
+        username=str(author.get("username") or ""),
     )

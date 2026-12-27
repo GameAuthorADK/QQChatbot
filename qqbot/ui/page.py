@@ -486,6 +486,13 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div id="memList"></div>
         <div id="memPager" class="pager"></div>
+
+        <div class="membar" style="margin-top:18px">
+          <h3>我认识的人（跨群画像）</h3>
+          <span class="hint">整理记忆时自动提炼；只记这个人本身的事，换个群也认得 TA。导出 / 导入记忆时一并带上。</span>
+        </div>
+        <div id="profList"></div>
+        <div id="profPager" class="pager"></div>
       </section>
     </div>
 
@@ -1177,6 +1184,7 @@ document.querySelectorAll("aside .navmain button").forEach(btn => {
     if (btn.dataset.tab === "persona") {
       loadMemoryPage(MEM_PAGE);
       loadReportsPage(PERSONA_PAGE);
+      loadProfiles(PROF_PAGE);
     }
   };
 });
@@ -2134,6 +2142,7 @@ $("memSummarize").onclick = async () => {
       : (r.failed ? "整理失败，待处理内容已保留" : "没有可整理的对话");
     await refresh();
     await loadMemoryPage(MEM_PAGE);
+    await loadProfiles(PROF_PAGE);
   } catch (e) {
     $("memSumMsg").textContent = "整理失败：" + e.message;
   } finally {
@@ -2154,8 +2163,112 @@ $("memImport").addEventListener("change", async (e) => {
     MEM_PAGE = 1;
     await refresh();
     await loadMemoryPage(1);
-    $("memFileMsg").textContent = `已导入，恢复 ${r.restored || 0} 条记忆`;
+    await loadProfiles(1);
+    const people = r.profiles ? `，${r.profiles} 份画像` : "";
+    $("memFileMsg").textContent = `已导入，恢复 ${r.restored || 0} 条记忆${people}`;
   } catch (err) { $("memFileMsg").textContent = "导入失败：" + err.message; }
+});
+
+// ---- 我认识的人（跨群画像） ----
+let PROF = [];
+let PROF_EDIT = -1;
+let PROF_PAGE = 1;
+let PROF_PAGES = 1;
+const PROF_PAGE_SIZE = 10;
+
+function renderProfiles() {
+  if (PROF_EDIT >= PROF.length) PROF_EDIT = -1;
+  if (!PROF.length) {
+    $("profList").innerHTML =
+      `<span class="hint">还没有画像。整理记忆时会自动从对话里提炼关于这个人的事。</span>`;
+    renderPager("profPager", 1, 1, "prof");
+    return;
+  }
+
+  const rows = PROF.map((it, i) => {
+    const head = `<div class="memrow2">
+        <code style="color:#8b93a1">…${it.member.slice(-6)}</code>
+        <span class="tag mode">跨群</span>
+      </div>`;
+    if (i === PROF_EDIT) {
+      return `<div class="memitem">
+        ${head}
+        <div class="memtextrow">
+          <textarea data-peditbox="${i}" rows="4" style="flex:1;min-width:0">${esc(it.profile)}</textarea>
+          <div class="memactions">
+            <button class="mini" data-psave="${i}">保存</button>
+            <button class="mini ghost" data-pcancel="${i}">取消</button>
+          </div>
+        </div>
+      </div>`;
+    }
+    return `<div class="memitem">
+      ${head}
+      <div class="memtextrow">
+        <div class="memtext">${esc(it.profile)}</div>
+        <div class="memactions">
+          <button class="mini ghost" data-pedit="${i}">编辑</button>
+          <button class="mini ghost" data-premove="${i}">删除</button>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+  $("profList").innerHTML = `<div class="memlist">${rows}</div>`;
+  renderPager("profPager", PROF_PAGE, PROF_PAGES, "prof");
+}
+
+async function loadProfiles(page) {
+  if (PROF_EDIT >= 0) return;
+  try {
+    const r = await api(`/api/memory/profiles?page=${page}&size=${PROF_PAGE_SIZE}`);
+    PROF = r.items || [];
+    PROF_PAGE = r.page || 1;
+    PROF_PAGES = r.pages || 1;
+    renderProfiles();
+  } catch (e) { /* 保持当前页 */ }
+}
+
+$("profList").addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const d = b.dataset;
+
+  if (d.pedit !== undefined) { PROF_EDIT = Number(d.pedit); renderProfiles(); return; }
+  if (d.pcancel !== undefined) { PROF_EDIT = -1; renderProfiles(); return; }
+
+  if (d.psave !== undefined) {
+    const i = Number(d.psave);
+    const box = document.querySelector(`[data-peditbox="${i}"]`);
+    const text = box ? box.value.trim() : "";
+    if (!text) return alert("内容不能为空");
+    try {
+      await api("/api/memory/profile", { method: "POST", body: JSON.stringify({
+        member: PROF[i].member, profile: text,
+      })});
+      PROF_EDIT = -1;
+      await loadProfiles(PROF_PAGE);
+    } catch (err) { alert("保存失败：" + err.message); }
+    return;
+  }
+
+  if (d.premove !== undefined) {
+    const i = Number(d.premove);
+    if (!confirm("删除这个人的画像？机器人在所有群里都不再记得 TA 是谁，群内记忆不受影响。")) return;
+    try {
+      await api("/api/memory/profile/delete", { method: "POST", body: JSON.stringify({
+        member: PROF[i].member,
+      })});
+      PROF_EDIT = -1;
+      await loadProfiles(PROF_PAGE);
+    } catch (err) { alert("删除失败：" + err.message); }
+  }
+});
+
+$("profPager").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-pager]");
+  if (!b || PROF_EDIT >= 0) return;
+  PROF_PAGE += Number(b.dataset.dir) || 0;
+  await loadProfiles(PROF_PAGE);
 });
 
 $("psSave").onclick = async () => {
@@ -3565,6 +3678,7 @@ api("/api/chat/preview/reset", { method: "POST" }).catch(() => {});
 loadPresets().then(refresh).catch(refresh).then(() => {
   loadMemoryPage(1);
   loadReportsPage(1);
+  loadProfiles(1);
 });
 refreshLogs();
 setInterval(refresh, 2500);

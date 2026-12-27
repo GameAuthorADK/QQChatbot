@@ -15,6 +15,8 @@ from . import errors
 from .paths import DB_PATH
 
 MAX_MEMORIES = 200
+#: 「我认识的这个人」最多保留多少人的画像
+MAX_PROFILES = 200
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -72,6 +74,13 @@ CREATE TABLE IF NOT EXISTS threads (
     pending       TEXT NOT NULL DEFAULT '[]',
     updated_at    REAL NOT NULL,
     PRIMARY KEY (group_openid, member_openid, mode)
+);
+
+-- 用户画像：只按人存、不按群，机器人靠它在任何群里都「认识这个人」
+CREATE TABLE IF NOT EXISTS person_profiles (
+    member_openid TEXT PRIMARY KEY,
+    profile       TEXT NOT NULL DEFAULT '',
+    updated_at    REAL NOT NULL
 );
 
 -- 每个群的回复设置覆盖；空表示沿用全局默认
@@ -388,7 +397,12 @@ class Store:
         pending: list,
         *,
         mode: str = "chat",
+        max_pending: int = 200,
     ) -> None:
+        try:
+            keep = max(1, int(max_pending))
+        except (TypeError, ValueError):
+            keep = 200
         with self._lock:
             self.conn.execute(
                 "INSERT INTO threads"
@@ -402,7 +416,7 @@ class Store:
                     member_openid,
                     mode,
                     summary or "",
-                    json.dumps(pending[-200:], ensure_ascii=False),
+                    json.dumps(pending[-keep:], ensure_ascii=False),
                     time.time(),
                 ),
             )
@@ -588,8 +602,128 @@ class Store:
         summary: str,
         mode: str = "chat",
     ) -> None:
-        _, pending = self.get_memory_state(group_openid, member_openid, mode)
-        self.save_memory_state(group_openid, member_openid, summary, pending, mode=mode)
+        """只改摘要，保留待整理队列（编辑、删除、导入记忆都用它）。"""
+        with self._lock:
+            _, pending = self.get_memory_state(group_openid, member_openid, mode)
+            self.save_memory_state(group_openid, member_openid, summary, pending, mode=mode)
+
+    def finish_summary(
+        self,
+        group_openid: str,
+        member_openid: str,
+        summary: str,
+        drop_n: int = 0,
+        mode: str = "chat",
+        fallback_pending: list | None = None,
+    ) -> None:
+        """整理完成时原子写回：在锁内读**当前** pending，只去掉队头 drop_n 条。
+
+        整理期间新消息只会追加到队尾，这样写回不会用启动时的快照覆盖它们。
+        成功传 drop_n=本批条数；失败传 drop_n=0 并保留原摘要。
+        fallback_pending 只在库里没有这条队列时使用（兼容未先把快照落库的调用方）。
+        """
+        with self._lock:
+            _, pending = self.get_memory_state(group_openid, member_openid, mode)
+            try:
+                n = max(0, int(drop_n))
+            except (TypeError, ValueError):
+                n = 0
+            if pending or not fallback_pending:
+                rest = pending[n:] if n else pending
+            else:
+                rest = list(fallback_pending)
+            self.save_memory_state(
+                group_openid, member_openid, summary, rest, mode=mode
+            )
+
+    # ── 用户画像（跨群） ──────────────────────────────────
+    def get_profile(self, member_openid: str) -> str:
+        """「我认识的这个人」；没有画像时返回空串。"""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT profile FROM person_profiles WHERE member_openid=?",
+                (member_openid,),
+            ).fetchone()
+        return (row[0] or "") if row else ""
+
+    def profile_exists(self, member_openid: str) -> bool:
+        """有没有画像记录。没有记录和画像为空是两回事：
+        前者才需要根据旧记忆补建，后者说明已经提炼过、确实没什么可记。
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM person_profiles WHERE member_openid=?",
+                (member_openid,),
+            ).fetchone()
+        return row is not None
+
+    def set_profile(self, member_openid: str, profile: str) -> None:
+        """写入画像；传空串表示「提炼过但没有内容」，记录本身保留。"""
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO person_profiles(member_openid,profile,updated_at) "
+                "VALUES(?,?,?) ON CONFLICT(member_openid) DO UPDATE SET "
+                "profile=excluded.profile, updated_at=excluded.updated_at",
+                (member_openid, (profile or "").strip(), time.time()),
+            )
+            self._trim_profiles()
+            self.conn.commit()
+
+    def delete_profile(self, member_openid: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM person_profiles WHERE member_openid=?",
+                (member_openid,),
+            )
+            self.conn.commit()
+
+    def _trim_profiles(self) -> None:
+        """画像总数超过上限时，清掉最久没有更新的。"""
+        rows = self.conn.execute(
+            "SELECT member_openid FROM person_profiles ORDER BY updated_at ASC"
+        ).fetchall()
+        for (member,) in rows[: max(0, len(rows) - MAX_PROFILES)]:
+            self.conn.execute(
+                "DELETE FROM person_profiles WHERE member_openid=?", (member,)
+            )
+
+    def list_profiles(self, limit: int = MAX_PROFILES) -> list[dict]:
+        """所有有内容的画像，供导出。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT member_openid, profile, updated_at FROM person_profiles "
+                "WHERE profile != '' ORDER BY updated_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {"member": r[0], "profile": r[1] or "", "updated_at": float(r[2] or 0)}
+            for r in rows
+        ]
+
+    def list_profiles_page(
+        self, page: int = 1, size: int = 10
+    ) -> tuple[list[dict], int]:
+        size = max(1, min(50, int(size)))
+        page = max(1, int(page))
+        with self._lock:
+            total = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM person_profiles WHERE profile != ''"
+                ).fetchone()[0]
+                or 0
+            )
+            pages = max(1, (total + size - 1) // size)
+            page = min(page, pages)
+            rows = self.conn.execute(
+                "SELECT member_openid, profile, updated_at FROM person_profiles "
+                "WHERE profile != '' ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                (size, (page - 1) * size),
+            ).fetchall()
+        items = [
+            {"member": r[0], "profile": r[1] or "", "updated_at": float(r[2] or 0)}
+            for r in rows
+        ]
+        return items, total
 
     def close(self) -> None:
         with self._lock:
@@ -1688,6 +1822,16 @@ class Store:
         self._migrate()
         with self._lock:
             self._trim_summaries()
+            # 还原进来的数据不能替主人启用插件：全部关掉，由主人确认后手动重新启用
+            for sql in (
+                "UPDATE code_plugins SET enabled=0",
+                "UPDATE minigames SET enabled=0",
+                "UPDATE rule_plugins SET hooks_enabled=0",
+            ):
+                try:
+                    self.conn.execute(sql)
+                except sqlite3.Error:
+                    pass
             self.conn.commit()
 
     def reset_all(self) -> None:
@@ -1715,6 +1859,7 @@ class Store:
             "proactive_log",
             "proactive_judged",
             "plugin_kv",
+            "person_profiles",
         ]
         with self._lock:
             for table in tables:
