@@ -304,7 +304,9 @@ InternalMsg { scene, group_openid, member_openid, member_role,
 
 - `content` 已自动去掉 @ 前缀
 - `author.member_role` ∈ {member, admin, owner}
-- `author.username`（昵称）**不可信**，禁止用于任何权限判断
+- `author.username`（QQ 昵称；群名片 `member_nickname` **不读取**）**不可信**，禁止用于任何权限判断
+- 称呼只来自用户明确偏好或 QQ 昵称；没有时用通用称呼，**不用 openid 尾号称呼用户**
+- 每轮生成时动态注入当前本机时间（日期 / 时分 / 星期 / UTC 偏移），只作提示词上下文，不写入记忆
 - `message_scene.ext` 里含 `auth_token=...`，`attachments.url` 含 `rkey` → 均为短期凭据
 - `union_openid` 隐私敏感，默认不存
 - `msg_elements`（type 102/103 聊天记录、引用）默认关闭，属提示词注入高发载体

@@ -5,7 +5,7 @@
 基于 DeepSeek V4.1 Flash、GLM 5.4 开发。
 
 > 完整中文使用手册见 [README.txt](README.txt)。  
-> 当前版本：0.4.0
+> 当前版本：0.4.1
 
 ## 开发说明
 
@@ -31,7 +31,7 @@
 
 ## 直接使用
 
-下载 Release 里的 `QQChatbot-0.4.0-win64.zip`，解压后双击 `QQChatbot.exe`。
+下载 Release 里的 `QQChatbot-0.4.1-win64.zip`，解压后双击 `QQChatbot.exe`。
 第一次启动会生成 `config`、`data`、`logs` 等目录，请不要删除。
 
 ## 从源码运行

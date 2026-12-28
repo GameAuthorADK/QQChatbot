@@ -31,7 +31,8 @@ class GroupMessage:
     raw_type: str = "GROUP_AT_MESSAGE_CREATE"
     mentioned: bool = True
     union_openid: str = ""
-    #: 群昵称。平台不保证一定下发；是用户自己填的，只能当称呼用，不能用于权限判断
+    #: QQ 用户昵称（不是群名片；平台下发的 author.member_nickname 不读取）。
+    #: 平台不保证一定下发；只能当称呼用，不能用于权限判断。
     username: str = ""
 
 
